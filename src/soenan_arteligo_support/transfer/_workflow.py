@@ -3,13 +3,15 @@ from __future__ import annotations
 import errno
 import mimetypes
 import os
+import re
 import secrets
 import sys
 import tempfile
 import uuid
-from base64 import b64encode
+from base64 import b64encode, urlsafe_b64encode
 from collections.abc import Callable, Generator, Iterator, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import BinaryIO, cast
 from urllib.parse import parse_qsl, unquote, urlsplit
@@ -36,7 +38,7 @@ from ._http import (
     put_ciphertext,
 )
 
-_SIGNING_QUERY_NAMES = {
+_SIGV4_QUERY_NAMES = {
     "X-Amz-Algorithm",
     "X-Amz-Credential",
     "X-Amz-Date",
@@ -44,6 +46,9 @@ _SIGNING_QUERY_NAMES = {
     "X-Amz-Signature",
     "X-Amz-SignedHeaders",
 }
+_CLOUDFRONT_QUERY_NAMES = {"Expires", "Signature", "Key-Pair-Id", "Hash-Algorithm"}
+_CLOUDFRONT_SIGNATURE = re.compile(r"[A-Za-z0-9~\-]+_{0,2}")
+_CLOUDFRONT_KEY_ID = re.compile(r"[A-Za-z0-9]+")
 
 
 def _file_operation(
@@ -89,6 +94,7 @@ def _file_operation(
 def _capability(
     value: app.FileOperationResponse,
     *,
+    viewer_origin: str,
     method: str,
     scope: str,
     object_id: str,
@@ -105,6 +111,8 @@ def _capability(
     except ValueError:
         raise E2eeError("invalid_capability") from None
     path = unquote(parsed.path)
+    object_path = f"/projects/{scope}/encrypted-objects/{object_id}.bin"
+    cloudfront = path == object_path
     if (
         parsed.scheme != "https"
         or not parsed.hostname
@@ -117,42 +125,86 @@ def _capability(
         or "\\" in path
         or "//" in path
         or any(p in {".", ".."} for p in path.split("/"))
-        or not path.endswith(f"/projects/{scope}/encrypted-objects/{object_id}.bin")
+        or not path.endswith(object_path)
+        or (
+            cloudfront and not url.startswith(f"{viewer_origin}{object_path}?")
+        )
+        or length <= 0
         or value.content_length != length
         or value.state != ("uploading" if method == "PUT" else "ready")
     ):
         raise E2eeError("invalid_capability")
     query = dict(query_pairs)
     headers = {header.name: header.value for header in value.headers}
-    expected_query = _SIGNING_QUERY_NAMES
     expected_headers: dict[str, str] = {}
-    signed = {"host"}
     if method == "PUT":
-        expected_headers = {
-            "content-type": "application/octet-stream",
-            "x-amz-checksum-sha256": b64encode(digest).decode("ascii"),
-        }
+        if len(digest) != 32 or not 1 <= value.part_number <= 10_000:
+            raise E2eeError("invalid_capability")
+        expected_headers = {"content-type": "application/octet-stream"}
+        if not cloudfront and multipart and parsed.hostname.endswith(
+            ".r2.cloudflarestorage.com"
+        ):
+            expected_headers["x-amz-content-sha256"] = digest.hex()
+        else:
+            expected_headers["x-amz-checksum-sha256"] = b64encode(digest).decode("ascii")
         if multipart:
-            expected_query = _SIGNING_QUERY_NAMES | {"partNumber", "uploadId"}
             if query.get("partNumber") != str(value.part_number) or not query.get(
                 "uploadId"
             ):
                 raise E2eeError("invalid_capability")
         else:
             expected_headers["if-none-match"] = "*"
-        signed.update(expected_headers)
-        signed.add("content-length")
     if (
         len(query) != len(query_pairs)
-        or query.keys() != expected_query
         or not all(query.values())
-        or query["X-Amz-Algorithm"] != "AWS4-HMAC-SHA256"
-        or query.get("X-Amz-SignedHeaders") != ";".join(sorted(signed))
         or len(headers) != len(value.headers)
         or headers != expected_headers
     ):
         raise E2eeError("invalid_capability")
+    multipart_keys = {"partNumber", "uploadId"} if method == "PUT" and multipart else set()
+    if cloudfront:
+        if method == "PUT":
+            scope_name = "x-soenan-put"
+            encoded_digest = urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+            scope_value = f"{length}.{encoded_digest}"
+        else:
+            scope_name, scope_value = "x-soenan-get", "full"
+        if (
+            query.keys() != _CLOUDFRONT_QUERY_NAMES | {scope_name} | multipart_keys
+            or query[scope_name] != scope_value
+            or query["Hash-Algorithm"] != "SHA256"
+            or len(query["Signature"]) % 4 != 0
+            or _CLOUDFRONT_SIGNATURE.fullmatch(query["Signature"]) is None
+            or _CLOUDFRONT_KEY_ID.fullmatch(query["Key-Pair-Id"]) is None
+        ):
+            raise E2eeError("invalid_capability")
+        _validate_cloudfront_expiry(value.expires_at, query["Expires"])
+        return url, headers
+
+    signed = {"host"}
+    if method == "PUT":
+        signed.update(expected_headers)
+        signed.add("content-length")
+    if (
+        query.keys() != _SIGV4_QUERY_NAMES | multipart_keys
+        or query["X-Amz-Algorithm"] != "AWS4-HMAC-SHA256"
+        or query.get("X-Amz-SignedHeaders") != ";".join(sorted(signed))
+    ):
+        raise E2eeError("invalid_capability")
     return url, headers
+
+
+def _validate_cloudfront_expiry(expires_at: str, query_expiry: str) -> None:
+    try:
+        expiry = datetime.strptime(expires_at, "%Y-%m-%dT%H:%M:%SZ").replace(
+            tzinfo=timezone.utc
+        )
+    except ValueError:
+        raise E2eeError("invalid_capability") from None
+    seconds = int(expiry.timestamp())
+    lifetime = (expiry - datetime.now(timezone.utc)).total_seconds()
+    if seconds <= 0 or query_expiry != str(seconds) or not 0 < lifetime <= 300:
+        raise E2eeError("invalid_capability")
 
 
 def _missing_parts(
@@ -213,6 +265,7 @@ def _put_missing_parts(
             )
             url, headers = _capability(
                 capability,
+                viewer_origin=session.origin,
                 method="PUT",
                 scope=project_id,
                 object_id=descriptor.object_id,
@@ -649,6 +702,7 @@ def _download_frames(
     )
     url, headers = _capability(
         capability,
+        viewer_origin=session.origin,
         method="GET",
         scope=project_id,
         object_id=descriptor.object_id,
